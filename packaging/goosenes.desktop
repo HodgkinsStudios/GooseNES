@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GooseNES
+Comment=Experimental Goose-based NES emulator
+Exec=GooseNES
+Icon=goosenes
+Terminal=false
+Categories=Game;Emulator;
+StartupNotify=true
