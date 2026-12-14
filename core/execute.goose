@@ -309,7 +309,19 @@ fn interrupt(m: machine::State&, vector: u16, is_brk: bool) {
     let status = (m.cpu_state.p | 0x20) | (if is_brk { 0x10 } else { 0 });
     push(m, status);
     flag(m, 4, true);
-    m.cpu_state.pc = read16(m, vector);
+    // The vector bus address is not committed until the stack-push
+    // portion of interrupt entry finishes. An NMI edge arriving while
+    // BRK or IRQ is pushing its stack frame hijacks the *vector*, but
+    // does not change the already-pushed PC or BRK flag.
+    var chosen_vector = vector;
+    if vector == 0xFFFE && m.cpu_state.nmi_pending && m.nmi_sync_delay == 0 {
+        chosen_vector = 0xFFFA;
+        m.cpu_state.nmi_pending = false;
+    }
+    m.cpu_state.pc = read16(m, chosen_vector);
+    // A new edge cannot be polled again during an interrupt
+    // vector fetch. The handler executes its first opcode first.
+    m.interrupt_poll_inhibit_once = chosen_vector == 0xFFFE && m.cpu_state.nmi_pending;
 }
 fn reset(m: machine::State&) {
     m.cpu_state.pc = (bus::read(m, 0xFFFC) as u16) | ((bus::read(m, 0xFFFD) as u16) << 8);
@@ -352,15 +364,21 @@ fn shift(m: machine::State&, action: i32, value: u8) -> u8 {
 // Taken branches do a real throwaway read from the PC, then a second
 // read at the uncorrected page address if the displacement crosses a page.
 // This is externally observable when a branch straddles memory-mapped I/O.
-fn branch(m: machine::State&, condition: bool, displacement: u16) -> u8 {
+fn branch(m: machine::State&, condition: bool, displacement: u16, opcode_irq_line: bool) -> u8 {
+    m.irq_poll_override_valid = true;
+    m.irq_poll_override_line = opcode_irq_line;
     if !condition { return 0; }
     let old_pc = m.cpu_state.pc;
     let ignored = timing::cpu_read(m, old_pc);
+    let irq_after_branch_dummy = m.irq_level_latest;
     let delta: i32 = if displacement < 128 { displacement as i32 } else { (displacement as i32) - 256 };
     let target: u16 = ((old_pc as i32) + delta) as u16;
     m.cpu_state.pc = target;
     if (old_pc & 0xFF00) != (target & 0xFF00) {
         let ignored_crossing = timing::cpu_read(m, (old_pc & 0xFF00) | (target & 0x00FF));
+        // Page-crossing taken branches perform an additional IRQ poll
+        // before the final high-byte correction cycle.
+        m.irq_poll_override_line = m.irq_poll_override_line || irq_after_branch_dummy;
         return 2;
     }
     return 1;
@@ -374,13 +392,22 @@ fn step(m: machine::State&) -> u8 {
     m.dmc_extra_cycles = 0;
     m.dmc_halt_in_instruction = false;
     if m.dma_pending && !m.dma_active {
+        // The 2A03 polls IRQ before the RDY-held opcode read. Preserve
+        // that poll through the OAM transfer rather than taking an IRQ
+        // which first becomes pending during its stalled bus cycles.
+        m.dma_held_irq_level = m.irq_level_previous;
         m.dma_pending = false;
         m.dma_active = true;
         m.dma_index = 0;
         m.dma_read_phase = true;
         m.dma_dmc_stall = 0;
-        // CPU parity at DMA start determines 513 or 514 cycles.
-        m.dma_dummy = 1 + ((m.cpu_state.cycles & 1) as i32);
+        m.dma_dmc_phase = 0;
+        m.dma_oam_finished = false;
+        // The next CPU read is held by RDY for a HALT cycle. If that
+        // HALT begins on GET, an additional PUT alignment clock is needed
+        // before OAM's first source GET; OAM $2004 writes use PUT.
+        // This selection applies with or without a pending DMC request.
+        m.dma_dummy = if (m.apu_state.frame_counter & 1) == 0 { 2 } else { 1 };
         m.dma_stall = 512 + m.dma_dummy;
     }
     if m.dma_active {
@@ -390,15 +417,28 @@ fn step(m: machine::State&) -> u8 {
         m.cpu_state.cycles += slice;
         return slice;
     }
+    // Resume the opcode fetch that OAM's RDY halt suspended. The IRQ
+    // decision was made before DMA; a new IRQ is polled on the next opcode.
+    if m.dma_index == 256 && !m.dma_active {
+        m.irq_poll_override_valid = true;
+        m.irq_poll_override_line = m.dma_held_irq_level;
+        m.dma_index = 0;
+    }
     // IRQ polling at the instruction boundary uses the previous sample of
     // the I flag. CLI/SEI/PLP/RTI therefore take effect one instruction later
     // for an already pending IRQ (NMI has independent edge priority).
+    let skip_interrupt_poll = m.interrupt_poll_inhibit_once;
+    m.interrupt_poll_inhibit_once = false;
     let sampled_i = m.cpu_state.irq_mask_sampled;
     m.cpu_state.irq_mask_sampled = has(m, 4);
     let nmi_deferred = m.nmi_defer_after_ctrl_write;
     m.nmi_defer_after_ctrl_write = false;
-    if (m.cpu_state.nmi_pending && !nmi_deferred) || (m.irq_level_previous && !sampled_i) {
-        let nmi = m.cpu_state.nmi_pending && !nmi_deferred;
+    let polled_irq_line = if m.irq_poll_override_valid {
+        m.irq_poll_override_line
+    } else { m.irq_level_previous };
+    m.irq_poll_override_valid = false;
+    if !skip_interrupt_poll && ((m.cpu_state.nmi_pending && m.nmi_sync_delay == 0 && !nmi_deferred) || (polled_irq_line && !sampled_i)) {
+        let nmi = m.cpu_state.nmi_pending && m.nmi_sync_delay == 0 && !nmi_deferred;
         if nmi { m.cpu_state.nmi_pending = false; }
         // IRQ/NMI entry performs two dummy PC reads ahead of its stack pushes.
         let discarded1 = timing::cpu_read(m, m.cpu_state.pc);
@@ -411,6 +451,9 @@ fn step(m: machine::State&) -> u8 {
         return elapsed;
     }
     let opcode = fetch8(m);
+    // On a non-page-crossing branch this is the only interrupt poll;
+    // do not replace it with the IRQ line sampled after the branch dummy read.
+    let irq_line_after_opcode = m.irq_level_latest;
     let d = decode(opcode);
     if d.action == 0 {
         m.cpu_state.halted = true;
@@ -489,16 +532,16 @@ fn step(m: machine::State&) -> u8 {
         1 => { add(m, v); }, // ADC
         2 => { m.cpu_state.a &= v; nz(m, m.cpu_state.a); }, // AND
         3 => { if d.mode == 1 { m.cpu_state.a = shift(m, d.action, m.cpu_state.a); } else { timing::cpu_write(m, addr, v); timing::cpu_write(m, addr, shift(m, d.action, v)); } }, // ASL
-        4 => { extra += branch(m, !has(m,1), addr); }, // BCC
-        5 => { extra += branch(m, has(m,1), addr); }, // BCS
-        6 => { extra += branch(m, has(m,2), addr); }, // BEQ
+        4 => { extra += branch(m, !has(m,1), addr, irq_line_after_opcode); }, // BCC
+        5 => { extra += branch(m, has(m,1), addr, irq_line_after_opcode); }, // BCS
+        6 => { extra += branch(m, has(m,2), addr, irq_line_after_opcode); }, // BEQ
         7 => { flag(m, 2, (m.cpu_state.a & v) == 0); flag(m, 0x40, (v & 0x40) != 0); flag(m, 0x80, (v & 0x80) != 0); }, // BIT
-        8 => { extra += branch(m, has(m,0x80), addr); }, // BMI
-        9 => { extra += branch(m, !has(m,2), addr); }, // BNE
-        10 => { extra += branch(m, !has(m,0x80), addr); }, // BPL
+        8 => { extra += branch(m, has(m,0x80), addr, irq_line_after_opcode); }, // BMI
+        9 => { extra += branch(m, !has(m,2), addr, irq_line_after_opcode); }, // BNE
+        10 => { extra += branch(m, !has(m,0x80), addr, irq_line_after_opcode); }, // BPL
         11 => { m.cpu_state.pc++; interrupt(m, 0xFFFE, true); }, // BRK
-        12 => { extra += branch(m, !has(m,0x40), addr); }, // BVC
-        13 => { extra += branch(m, has(m,0x40), addr); }, // BVS
+        12 => { extra += branch(m, !has(m,0x40), addr, irq_line_after_opcode); }, // BVC
+        13 => { extra += branch(m, has(m,0x40), addr, irq_line_after_opcode); }, // BVS
         14 => { flag(m, 1, false); }, // CLC
         15 => { flag(m, 8, false); }, // CLD
         16 => { flag(m, 4, false); }, // CLI
@@ -528,7 +571,7 @@ fn step(m: machine::State&) -> u8 {
         40 => { if d.mode == 1 { m.cpu_state.a = shift(m, d.action, m.cpu_state.a); } else { timing::cpu_write(m, addr, v); timing::cpu_write(m, addr, shift(m, d.action, v)); } }, // ROL
         41 => { if d.mode == 1 { m.cpu_state.a = shift(m, d.action, m.cpu_state.a); } else { timing::cpu_write(m, addr, v); timing::cpu_write(m, addr, shift(m, d.action, v)); } }, // ROR
         42 => { let dummy_stack=timing::cpu_read(m, 0x0100 | (m.cpu_state.sp as u16)); m.cpu_state.p = (pop(m) & 0xEF) | 0x20; m.cpu_state.irq_mask_sampled = has(m, 4); m.cpu_state.pc = pop16(m); }, // RTI: restored I is visible at penultimate cycle poll
-        43 => { let ignored = timing::cpu_read(m, 0x0100 | (m.cpu_state.sp as u16)); m.cpu_state.pc = pop16(m) + 1; let discarded = timing::cpu_read(m, m.cpu_state.pc); }, // RTS
+        43 => { let ignored = timing::cpu_read(m, 0x0100 | (m.cpu_state.sp as u16)); m.cpu_state.pc = pop16(m); let discarded = timing::cpu_read(m, m.cpu_state.pc); m.cpu_state.pc++; }, // RTS: final dummy read occurs at stacked return address before PC increment
         44 => { add(m, v ^ 0xFF); }, // SBC
         45 => { flag(m, 1, true); }, // SEC
         46 => { flag(m, 8, true); }, // SED
@@ -564,7 +607,11 @@ fn step(m: machine::State&) -> u8 {
             flag(m, 0x40, (((m.cpu_state.a >> 6) ^ (m.cpu_state.a >> 5)) & 1) != 0);
         },
         68 => { m.cpu_state.a = (m.cpu_state.a | 0xEE) & m.cpu_state.x & v; nz(m, m.cpu_state.a); }, // ANE: revision-dependent analog behavior
-        69 => { m.cpu_state.a = (m.cpu_state.a | 0xEE) & v; m.cpu_state.x = m.cpu_state.a; nz(m, m.cpu_state.a); }, // LXA: revision-dependent
+        69 => { // ATX/LAX immediate ($AB): stable 2A03 behavior targeted by instruction suites.
+            // Unlike XAA ($8B), this immediate load copies the operand to
+            // both A and X, with Z/N derived from the loaded value.
+            m.cpu_state.a = v; m.cpu_state.x = v; nz(m, v);
+        },
         70 => { let old = m.cpu_state.a & m.cpu_state.x; m.cpu_state.x = old - v; flag(m, 1, old >= v); nz(m, m.cpu_state.x); }, // AXS
         71 => { // AHX: a NMOS 2A03 revision-dependent unstable indexed store.
             // This CPU revision drives the X register (rather than the

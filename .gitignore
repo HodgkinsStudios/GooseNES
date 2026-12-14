@@ -1,0 +1,66 @@
+# Generated executables, objects, intermediates and package outputs
+/GooseNES
+/build/
+/dist/
+/out/
+/obj/
+/target/
+*.o
+*.a
+*.so
+*.dll
+*.dylib
+*.exe
+*.app/
+*.pyc
+__pycache__/
+*.log
+*.tmp
+*.bak
+.cache/
+
+# User-supplied ROMs, BIOS images, disk images and saves
+*.nes
+*.fds
+*.nsf
+*.unf
+*.unif
+*.sfc
+*.rom
+*.sav
+*.srm
+/disksys.rom
+/roms/
+/ROMS/
+/test-roms/
+/TEST_ROMS/
+
+# Private test evidence, regression reports, screenshots and scratch files
+# Keep only the intentional README AccuracyCoin image.
+/test-results/
+/test_results/
+/TEST_RESULTS/
+/active_tests/
+/ACTIVE_TESTS/
+/private_tests/
+/evidence/
+/EVIDENCE/
+/screenshots/*
+!/screenshots/accuracycoin_final.png
+/captures/
+/traces/
+/logs/
+*.csv
+*.tsv
+*.xlsx
+
+# Local checkpoints, archives and editor-specific files
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.part*
+/GooseNES_Checkpoints/
+.DS_Store
+.vscode/
+.idea/

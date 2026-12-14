@@ -3,7 +3,12 @@ namespace native;
 // SDL3 native file dialog and gamepad access, in platform/native.c.
 // These are a small C bridge, not an alternate emulator implementation.
 extern fn goosenes_set_window_icon();
+extern fn goosenes_set_fullscreen(enable: i32) -> i32;
+extern fn goosenes_fullscreen_state() -> i32;
+extern fn goosenes_fullscreen_transitioning() -> i32;
 extern fn goosenes_dialog_open();
+extern fn goosenes_dialog_open_bios();
+extern fn goosenes_dialog_kind() -> i32;
 extern fn goosenes_dialog_status() -> i32;
 extern fn goosenes_dialog_take(out: u8[:]) -> i64;
 extern fn goosenes_dialog_dismiss();

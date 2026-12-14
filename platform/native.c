@@ -20,17 +20,72 @@ extern SDL_Surface *SDL_LoadBMP_IO(SDL_IOStream *src, bool closeio);
 extern SDL_Window **SDL_GetWindows(int *count);
 extern bool SDL_SetWindowIcon(SDL_Window *window, SDL_Surface *icon);
 extern void SDL_DestroySurface(SDL_Surface *surface);
+extern bool SDL_SetWindowFullscreen(SDL_Window *window, bool fullscreen);
+extern bool SDL_SetWindowFullscreenMode(SDL_Window *window, const void *mode);
+extern uint64_t SDL_GetWindowFlags(SDL_Window *window);
+extern uint64_t SDL_GetTicks(void);
+
+/* SDL3's desktop-borderless request is asynchronous on some platforms.
+ * Never wait on SDL_SyncWindow() on the emulation/render thread: it can
+ * block through the window manager's fullscreen animation.
+ * A short transition guard prevents menu and Escape from issuing overlapping
+ * requests while the GPU swapchain and window size settle. */
+#define GOOSES_SDL_WINDOW_FULLSCREEN UINT64_C(0x0000000000000001)
+static SDL_Window *goosenes_cached_window = NULL;
+static bool goosenes_fullscreen_requested = false;
+static bool goosenes_fullscreen_pending = false;
+static uint64_t goosenes_fullscreen_request_ms = 0;
+
+static SDL_Window *goosenes_window(void) {
+    if (goosenes_cached_window) return goosenes_cached_window;
+    int count = 0;
+    SDL_Window **windows = SDL_GetWindows(&count);
+    if (!windows) return NULL;
+    if (count > 0) goosenes_cached_window = windows[0];
+    SDL_free(windows);
+    return goosenes_cached_window;
+}
+
+int32_t goosenes_fullscreen_state(void) {
+    SDL_Window *window = goosenes_window();
+    return window && (SDL_GetWindowFlags(window) & GOOSES_SDL_WINDOW_FULLSCREEN) ? 1 : 0;
+}
+
+int32_t goosenes_fullscreen_transitioning(void) {
+    if (!goosenes_fullscreen_pending) return 0;
+    uint64_t elapsed = SDL_GetTicks() - goosenes_fullscreen_request_ms;
+    const bool reached = (goosenes_fullscreen_state() != 0) == goosenes_fullscreen_requested;
+    /* Minimum settling window avoids accidental double toggles; timeout
+     * recovers when a window manager refuses the asynchronous request. */
+    if (elapsed >= 1100 || (elapsed >= 180 && reached)) {
+        goosenes_fullscreen_pending = false;
+        return 0;
+    }
+    return 1;
+}
+
+int32_t goosenes_set_fullscreen(int32_t enable) {
+    SDL_Window *window = goosenes_window();
+    if (!window || goosenes_fullscreen_transitioning()) return 0;
+    const bool next = enable != 0;
+    if ((goosenes_fullscreen_state() != 0) == next) return 1;
+    /* Explicitly use the desktop's native mode, never exclusive fullscreen.
+     * The swapchain is retained by Goose; pixels remain aspect-correct. */
+    if (next) (void)SDL_SetWindowFullscreenMode(window, NULL);
+    if (!SDL_SetWindowFullscreen(window, next)) return 0;
+    goosenes_fullscreen_requested = next;
+    goosenes_fullscreen_pending = true;
+    goosenes_fullscreen_request_ms = SDL_GetTicks();
+    return 1;
+}
+
 void goosenes_set_window_icon(void) {
     SDL_IOStream *source = SDL_IOFromFile("assets/goosenes-icon.bmp", "rb");
     if (!source) return; /* e.g. launching an unpackaged executable */
     SDL_Surface *surface = SDL_LoadBMP_IO(source, true);
     if (!surface) return;
-    int count = 0;
-    SDL_Window **windows = SDL_GetWindows(&count);
-    if (windows) {
-        if (count > 0 && windows[0]) SDL_SetWindowIcon(windows[0], surface);
-        SDL_free(windows);
-    }
+    SDL_Window *window = goosenes_window();
+    if (window) SDL_SetWindowIcon(window, surface);
     SDL_DestroySurface(surface);
 }
 
@@ -57,9 +112,16 @@ static char picked_path[4096];
 /* 0 idle, 1 waiting, 2 selected, 3 canceled/error. */
 static int dialog_status = 0;
 /* Static lifetime because the file dialog completes asynchronously. */
-static const SDL_DialogFileFilter nes_filters[] = { { "NES ROM (*.nes)", "nes" } };
+static const SDL_DialogFileFilter nes_filters[] = {
+    { "NES / FDS / NSF media", "nes;fds;nsf" },
+    { "NES cartridge", "nes" }, { "Famicom disk", "fds" }, { "NES sound", "nsf" }
+};
+static const SDL_DialogFileFilter bios_filters[] = { { "FDS BIOS (8 KiB ROM)", "rom;bin" } };
+/* 0 = ordinary media picker; 1 = BIOS picker. */
+static int dialog_kind = 0;
 static SDL_Gamepad *active_pad = NULL;
 static SDL_JoystickID active_id = 0;
+static uint64_t next_gamepad_scan_ms = 0;
 
 static void goose_dialog_callback(void *userdata, const char *const *files, int filter) {
     (void)userdata;
@@ -79,8 +141,17 @@ void goosenes_dialog_open(void) {
     if (dialog_status == 1) return;
     dialog_status = 1;
     picked_path[0] = '\0';
-    SDL_ShowOpenFileDialog(goose_dialog_callback, NULL, NULL, nes_filters, 1, NULL, false);
+    dialog_kind = 0;
+    SDL_ShowOpenFileDialog(goose_dialog_callback, NULL, NULL, nes_filters, 4, NULL, false);
 }
+void goosenes_dialog_open_bios(void) {
+    if (dialog_status == 1) return;
+    dialog_kind = 1;
+    dialog_status = 1;
+    picked_path[0] = '\0';
+    SDL_ShowOpenFileDialog(goose_dialog_callback, NULL, NULL, bios_filters, 1, NULL, false);
+}
+int32_t goosenes_dialog_kind(void) { return dialog_kind; }
 int32_t goosenes_dialog_status(void) { return dialog_status; }
 int64_t goosenes_dialog_take(gs_bytes out) {
     if (dialog_status != 2) return 0;
@@ -94,11 +165,16 @@ int64_t goosenes_dialog_take(gs_bytes out) {
 void goosenes_dialog_dismiss(void) { if (dialog_status != 1) dialog_status = 0; }
 
 void goosenes_gamepad_poll(void) {
-    if (active_pad && !SDL_GamepadConnected(active_pad)) {
+    if (active_pad && SDL_GamepadConnected(active_pad)) return;
+    if (active_pad) {
         SDL_CloseGamepad(active_pad);
         active_pad = NULL;
         active_id = 0;
+        next_gamepad_scan_ms = 0; /* Reconnect promptly on unplug. */
     }
+    const uint64_t now = SDL_GetTicks();
+    if (now < next_gamepad_scan_ms) return;
+    next_gamepad_scan_ms = now + 150; /* Max ~150 ms hotplug latency. */
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     if (ids) {
