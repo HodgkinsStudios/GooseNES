@@ -21,6 +21,8 @@ An experimental Nintendo Entertainment System emulator written primarily in **[G
 
 ## Overview
 
+**Project status: Technical demo / showcase.** This repository is retained as a technical showcase. For the actively maintained NES and Famicom emulator from HodgkinsStudios, see [CipherNES](https://github.com/HodgkinsStudios/CipherNES).
+
 GooseNES is a native Linux NES emulator built around a Goose CPU, PPU, APU, cartridge bus and emulation scheduler. The project focuses on a usable desktop experience and improving hardware compatibility through independently verified test ROMs. This source tree includes development improvements beyond the v0.1 release; no new release is implied.
 
 ### Features
